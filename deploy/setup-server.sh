@@ -1,32 +1,36 @@
 #!/usr/bin/env bash
 #
-# One-time production server setup for the Lapinou backend.
+# One-time production server setup for the Lapinou stack (backend + website).
 # Run this ONCE on a fresh Ubuntu/Debian server (as a user with sudo rights).
 #
-# It installs Docker, clones the infra repo (docker-compose.prod.yml +
-# deploy/) and the backend app repo (source + Dockerfile), generates the
-# .env file, builds + starts the stack, and wires up the host-level Nginx
-# (vhost + Let's Encrypt cert via certbot's nginx plugin) for $DOMAIN.
+# It installs Docker, clones the infra repo (docker-compose.prod.yml + deploy/),
+# the backend app repo (into <deploy-path>/backend), and the website repo
+# (into <deploy-path>/website), generates the .env file, builds + starts the
+# stack, and wires up the host-level Nginx (vhosts + Let's Encrypt certs via
+# certbot's nginx plugin) for both the backend ($DOMAIN) and the website
+# ($WEBSITE_DOMAIN).
 #
 # This server already runs a host-level Nginx for other domains and owns
-# ports 80/443, so the lapinou nginx container only listens on
-# 127.0.0.1:8010 (plain HTTP); this script adds a host Nginx vhost that
-# reverse-proxies $DOMAIN to that port and runs `certbot --nginx` to get
-# the real certificate -- nothing left to do by hand.
+# ports 80/443:
+#   - lapinou_nginx (backend) listens on 127.0.0.1:8010
+#   - lapinou_website (Next.js) listens on 127.0.0.1:8011
+# This script adds host Nginx vhosts for both domains and runs `certbot --nginx`
+# to get the real certificates -- nothing left to do by hand.
 #
-# Both repos are private, so the server needs its own git credentials for
-# each (SSH deploy key, or an HTTPS URL containing a token) -- see --repo
-# and --backend-repo below. There is no Docker registry involved: the image
-# is built on the server itself and never pushed/pulled anywhere.
+# Repos are private, so the server needs its own git credentials (SSH deploy
+# key, or HTTPS URLs containing a token) -- see --repo, --backend-repo and
+# --website-repo below. There is no Docker registry involved: images are built
+# directly on the server.
 #
-# Sensitive values (DB password, Django secret key) are NEVER hardcoded
-# here: pass them as flags, or leave them out and you will be prompted for
-# them with hidden input.
+# Sensitive values (DB password, Django secret key) are NEVER hardcoded here:
+# pass them as flags, or leave them out and you will be prompted with hidden
+# input.
 #
 # Usage example:
-#   ./setup-server.sh --domain api.lapinou.example --email admin@lapinou.example
-#
-# (DB password / secret key will then be prompted interactively.)
+#   ./setup-server.sh \
+#     --domain api.clap-in.elienoel.dev \
+#     --website-domain clap-in.elienoel.dev \
+#     --email admin@elienoel.dev
 
 set -euo pipefail
 
@@ -35,30 +39,37 @@ set -euo pipefail
 REPO_URL="https://github.com/elienoel/lapinou-archi.git"
 # Backend app repo: contains the Django source + Dockerfile.
 BACKEND_REPO_URL="https://github.com/elienoel/lapinou-backend.git"
+# Website repo: contains the Next.js landing page + Dockerfile.
+WEBSITE_REPO_URL="https://github.com/elienoel/lapinou-landing-page.git"
 BRANCH="prod"
+WEBSITE_BRANCH="main"
 DEPLOY_PATH="/projects/lapinou-archi"
 DB_NAME="lapinou"
 DB_USER="lapinou"
 DB_PASSWORD=""
 SECRET_KEY=""
 DOMAIN=""
+WEBSITE_DOMAIN=""
 EMAIL=""
 ALLOWED_HOSTS=""
 
 # ---------- Parse arguments ----------
 while [ $# -gt 0 ]; do
     case "$1" in
-        --domain) DOMAIN="$2"; shift 2 ;;
-        --email) EMAIL="$2"; shift 2 ;;
-        --repo) REPO_URL="$2"; shift 2 ;;
-        --backend-repo) BACKEND_REPO_URL="$2"; shift 2 ;;
-        --branch) BRANCH="$2"; shift 2 ;;
-        --deploy-path) DEPLOY_PATH="$2"; shift 2 ;;
-        --db-name) DB_NAME="$2"; shift 2 ;;
-        --db-user) DB_USER="$2"; shift 2 ;;
-        --db-password) DB_PASSWORD="$2"; shift 2 ;;
-        --secret-key) SECRET_KEY="$2"; shift 2 ;;
-        --allowed-hosts) ALLOWED_HOSTS="$2"; shift 2 ;;
+        --domain)         DOMAIN="$2"; shift 2 ;;
+        --website-domain) WEBSITE_DOMAIN="$2"; shift 2 ;;
+        --email)          EMAIL="$2"; shift 2 ;;
+        --repo)           REPO_URL="$2"; shift 2 ;;
+        --backend-repo)   BACKEND_REPO_URL="$2"; shift 2 ;;
+        --website-repo)   WEBSITE_REPO_URL="$2"; shift 2 ;;
+        --branch)         BRANCH="$2"; shift 2 ;;
+        --website-branch) WEBSITE_BRANCH="$2"; shift 2 ;;
+        --deploy-path)    DEPLOY_PATH="$2"; shift 2 ;;
+        --db-name)        DB_NAME="$2"; shift 2 ;;
+        --db-user)        DB_USER="$2"; shift 2 ;;
+        --db-password)    DB_PASSWORD="$2"; shift 2 ;;
+        --secret-key)     SECRET_KEY="$2"; shift 2 ;;
+        --allowed-hosts)  ALLOWED_HOSTS="$2"; shift 2 ;;
         -h|--help)
             grep '^#' "$0" | sed 's/^# \{0,1\}//'
             exit 0
@@ -68,7 +79,11 @@ while [ $# -gt 0 ]; do
 done
 
 # ---------- Prompt for anything required but missing ----------
-[ -z "$DOMAIN" ] && read -r -p "Domain name (e.g. api.lapinou.example): " DOMAIN
+[ -z "$DOMAIN" ] && read -r -p "Backend domain name (e.g. api.clap-in.elienoel.dev): " DOMAIN
+if [ -z "$WEBSITE_DOMAIN" ]; then
+    read -r -p "Website domain name [clap-in.elienoel.dev]: " WEBSITE_DOMAIN
+    WEBSITE_DOMAIN="${WEBSITE_DOMAIN:-clap-in.elienoel.dev}"
+fi
 [ -z "$EMAIL" ] && read -r -p "Email for Let's Encrypt renewal notices: " EMAIL
 [ -z "$ALLOWED_HOSTS" ] && ALLOWED_HOSTS="$DOMAIN"
 
@@ -88,11 +103,13 @@ fi
 
 echo
 echo "== Configuration summary =="
-echo "Domain:         $DOMAIN"
-echo "Deploy path:    $DEPLOY_PATH"
-echo "Infra repo:     $REPO_URL @ $BRANCH"
-echo "Backend repo:   $BACKEND_REPO_URL @ $BRANCH"
-echo "DB name/user:   $DB_NAME / $DB_USER"
+echo "Backend domain:  $DOMAIN (127.0.0.1:8010)"
+echo "Website domain:  $WEBSITE_DOMAIN (127.0.0.1:8011)"
+echo "Deploy path:     $DEPLOY_PATH"
+echo "Infra repo:      $REPO_URL @ $BRANCH"
+echo "Backend repo:    $BACKEND_REPO_URL @ $BRANCH"
+echo "Website repo:    $WEBSITE_REPO_URL @ $WEBSITE_BRANCH"
+echo "DB name/user:    $DB_NAME / $DB_USER"
 echo
 
 # ---------- 1. Install base packages (git, envsubst) ----------
@@ -141,70 +158,101 @@ else
     git clone --branch "$BRANCH" "$BACKEND_REPO_URL" "$BACKEND_PATH"
 fi
 
+# ---------- 5. Clone or update the website repo ----------
+WEBSITE_PATH="$DEPLOY_PATH/website"
+if [ -d "$WEBSITE_PATH/.git" ]; then
+    echo "Website repo already present at $WEBSITE_PATH, pulling latest $WEBSITE_BRANCH..."
+    git -C "$WEBSITE_PATH" fetch origin "$WEBSITE_BRANCH"
+    git -C "$WEBSITE_PATH" checkout "$WEBSITE_BRANCH"
+    git -C "$WEBSITE_PATH" pull origin "$WEBSITE_BRANCH"
+else
+    echo "Cloning $WEBSITE_REPO_URL ($WEBSITE_BRANCH) into $WEBSITE_PATH..."
+    git clone --branch "$WEBSITE_BRANCH" "$WEBSITE_REPO_URL" "$WEBSITE_PATH"
+fi
+
 cd "$DEPLOY_PATH"
 
-# ---------- 5. Generate .env ----------
+# ---------- 6. Generate .env ----------
 cat > .env <<EOF
 DEBUG=False
 SECRET_KEY=${SECRET_KEY}
 ALLOWED_HOSTS=${ALLOWED_HOSTS}
-CSRF_TRUSTED_ORIGINS=https://${DOMAIN}
+CSRF_TRUSTED_ORIGINS=https://${DOMAIN},https://${WEBSITE_DOMAIN}
 DB_NAME=${DB_NAME}
 DB_USER=${DB_USER}
 DB_PASSWORD=${DB_PASSWORD}
 DOMAIN=${DOMAIN}
+WEBSITE_DOMAIN=${WEBSITE_DOMAIN}
 EOF
 chmod 600 .env
 echo ".env written to $DEPLOY_PATH/.env"
 
-# ---------- 6. Generate nginx.conf from template ----------
+# ---------- 7. Generate nginx.conf from template ----------
 DOMAIN="$DOMAIN" envsubst '${DOMAIN}' < deploy/nginx.conf.template > deploy/nginx.conf
 echo "deploy/nginx.conf generated for domain $DOMAIN"
 
-# ---------- 7. Build the backend image and start the stack ----------
-$DOCKER compose -f docker-compose.prod.yml build backend
+# ---------- 8. Build the backend & website images and start the stack ----------
+$DOCKER compose -f docker-compose.prod.yml build backend website
 $DOCKER compose -f docker-compose.prod.yml up -d
 
-# ---------- 8. Install nginx/certbot on the host if needed ----------
+# ---------- 9. Install nginx/certbot on the host if needed ----------
 if ! command -v nginx >/dev/null 2>&1 || ! command -v certbot >/dev/null 2>&1; then
     sudo apt-get update
     sudo apt-get install -y --no-install-recommends nginx certbot python3-certbot-nginx
 fi
 
-# ---------- 9. Host Nginx vhost: reverse-proxy $DOMAIN to the container ----------
-if [ -d /etc/nginx/sites-enabled ]; then
-    VHOST_PATH="/etc/nginx/sites-available/$DOMAIN"
-else
-    VHOST_PATH="/etc/nginx/conf.d/$DOMAIN.conf"
-fi
+# ---------- 10. Host Nginx vhosts: reverse-proxy backend & website ----------
+configure_vhost() {
+    local vhost_domain="$1"
+    local upstream_port="$2"
+    local vhost_path
 
-sudo tee "$VHOST_PATH" > /dev/null <<EOF
+    if [ -d /etc/nginx/sites-enabled ]; then
+        vhost_path="/etc/nginx/sites-available/$vhost_domain"
+    else
+        vhost_path="/etc/nginx/conf.d/$vhost_domain.conf"
+    fi
+
+    sudo tee "$vhost_path" > /dev/null <<EOF
 server {
     listen 80;
-    server_name ${DOMAIN};
+    server_name ${vhost_domain};
     client_max_body_size 20M;
 
     location / {
-        proxy_pass http://127.0.0.1:8010;
+        proxy_pass http://127.0.0.1:${upstream_port};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection 'upgrade';
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_cache_bypass \$http_upgrade;
     }
 }
 EOF
 
-if [ -d /etc/nginx/sites-enabled ]; then
-    sudo ln -sf "$VHOST_PATH" "/etc/nginx/sites-enabled/$DOMAIN"
-fi
+    if [ -d /etc/nginx/sites-enabled ]; then
+        sudo ln -sf "$vhost_path" "/etc/nginx/sites-enabled/$vhost_domain"
+    fi
+
+    echo "Host Nginx vhost written to $vhost_path (127.0.0.1:${upstream_port})."
+}
+
+configure_vhost "$DOMAIN" "8010"
+configure_vhost "$WEBSITE_DOMAIN" "8011"
 
 sudo nginx -t
 sudo systemctl reload nginx
-echo "Host Nginx vhost written to $VHOST_PATH and reloaded."
+echo "Host Nginx reloaded."
 
-# ---------- 10. Get/renew the Let's Encrypt certificate ----------
+# ---------- 11. Get/renew Let's Encrypt certificates ----------
 sudo certbot --nginx -d "$DOMAIN" --email "$EMAIL" --agree-tos --non-interactive --redirect
+sudo certbot --nginx -d "$WEBSITE_DOMAIN" --email "$EMAIL" --agree-tos --non-interactive --redirect
 
 echo
-echo "Setup complete. The backend should now be reachable at https://$DOMAIN"
+echo "Setup complete!"
+echo "  Backend : https://$DOMAIN"
+echo "  Website : https://$WEBSITE_DOMAIN"
 echo "For subsequent deployments (e.g. from CI), use deploy/deploy.sh instead."
