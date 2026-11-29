@@ -22,7 +22,7 @@ set -euo pipefail
 # ---------- Defaults ----------
 REPO_URL="https://github.com/elienoel/lapinou-landing-page.git"
 BRANCH="main"
-DEPLOY_PATH="/projects/lapinou-landing-page"
+DEPLOY_PATH="/projects/lapinou-archi"
 DOMAIN="clap-in.elienoel.dev"
 EMAIL=""
 APP_PORT="8011"
